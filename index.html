@@ -47,6 +47,12 @@
   .demo-bar{margin:0 0 10px;padding:8px 12px;border-radius:12px;background:#fff4d6;color:#7a5200;border:1px solid #f0d48a;font-size:13px;line-height:1.45;text-align:center}
   .demo-bar b{font-family:ui-monospace,Menlo,monospace;letter-spacing:1px}
   @media (prefers-color-scheme:dark){.demo-bar{background:#3a2f12;color:#f3d79a;border-color:#6b5520}}
+  /* r33 แถบรายการที่สแกนตอนไม่มีสัญญาณ รอส่ง */
+  .queue-bar{background:#e8f1ff;color:#1d3f73;border-color:#b9d0f5;text-align:left}
+  .queue-bar .q-line{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .queue-bar .q-line+.q-line{margin-top:6px}
+  .queue-bar .btn{flex:none}
+  @media (prefers-color-scheme:dark){.queue-bar{background:#14243d;color:#b9d0f5;border-color:#2c4b7a}}
   .loc-icon{width:46px;height:46px;border-radius:14px;background:var(--th-soft);display:flex;align-items:center;justify-content:center;font-size:22px;flex-shrink:0}
   .loc-card.ok .loc-icon{background:#dcfce7} .loc-card.bad .loc-icon{background:#fee2e2}
   .loc-body{flex:1;min-width:0}
@@ -428,6 +434,8 @@ html body #view-home .action-btn .a-time{font-size:calc(var(--u)*1.7);padding:ca
       <p class="small muted" style="margin-bottom:0">รหัส: <span class="code" id="tenant-error-code" data-noi18n></span></p>
     </div>
     <div class="demo-bar" id="demo-bar" hidden></div>
+    <!-- r33 ไม่มีสัญญาณ / รายการรอส่ง / ส่งไม่สำเร็จ -->
+    <div class="demo-bar queue-bar" id="queue-bar" hidden></div>
     <div class="card loc-card" id="loc-card">
       <div class="loc-icon svg-ic" id="loc-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/></svg></div>
       <div class="loc-body">
@@ -615,9 +623,11 @@ const CONFIG = {
   DETECT_INPUT: 320,          // ขนาดภาพที่ใช้ตรวจจับระหว่างสแกน (เล็ก = เร็ว)
   DESCRIPTOR_INPUT: 416,      // ขนาดภาพตอนสร้างลายเซ็นใบหน้า (ใหญ่ = แม่นขึ้น)
   SCAN_TIMEOUT_MS: 45000,     // หมดเวลาการสแกน
+  CHECKIN_TIMEOUT_MS: 30000,  // r33 รอเซิร์ฟเวอร์ตอบการลงเวลานานสุด เกินนี้ = ถือว่าไม่มีสัญญาณ เก็บไว้ส่งทีหลัง
+  QUEUE_MAX: 20,              // r33 เก็บรายการรอส่งในมือถือได้สูงสุด
   GPS_MAX_AGE_MS: 30000,      // ตำแหน่งต้องไม่เก่ากว่า 30 วินาที
   SAME_FACE_MAX_DIST: 0.55,   // ใบหน้าตอนเริ่ม-ตอนจบสแกนต้องเป็นคนเดียวกัน
-  APP_VERSION: '05.12-r32',      // แสดงมุมล่างหน้าแรก ใช้เช็กว่ามือถือโหลดไฟล์ล่าสุดแล้ว
+  APP_VERSION: '06.12-r33',      // แสดงมุมล่างหน้าแรก ใช้เช็กว่ามือถือโหลดไฟล์ล่าสุดแล้ว
   // ---- นับถอยหลังก่อนถ่ายรูปยืนยันตัวตน (r14) ----
   // หลังผ่านขั้นกะพริบตา/หันหน้า จะนับ 3-2-1 ให้คนสแกนค้างหน้าไว้ ระหว่างนับเก็บเฟรมที่ "คมที่สุด" ไว้ใช้
   // ถ้าหลับตา/อ้าปาก/หันออก/หน้าหลุดกรอบระหว่างนับ จะเริ่มนับใหม่
@@ -796,7 +806,8 @@ const state = {
   init: null, serverOffset: 0, lang: 'th', langRestore: null, langMain: 'th', langSub: '',
   pos: null, gpsError: null, gpsWatch: null,
   modelsPromise: null, stream: null, scan: null,
-  adminToken: null, adminData: null, prevView: 'home', resultTimer: null
+  adminToken: null, adminData: null, prevView: 'home', resultTimer: null,
+  offline: false, sync: null, flushing: false, reconnecting: false    // r33 สแกนตอนไม่มีสัญญาณ
 };
 
 const $ = (s, el) => (el || document).querySelector(s);
@@ -806,7 +817,7 @@ const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '
 /* =====================================================================
  * API: ใช้ google.script.run เมื่ออยู่ใน Apps Script, ไม่งั้นใช้ fetch
  * ===================================================================*/
-function api(action, payload) {
+function api(action, payload, opts) {
   payload = payload || {};
   const isGas = typeof google !== 'undefined' && google.script && google.script.run;
   let p;
@@ -820,11 +831,18 @@ function api(action, payload) {
   } else {
     if (TENANT.error) return Promise.reject(new Error(TENANT.error));   // รหัสบริษัทผิด ไม่เรียกเซิร์ฟเวอร์ใดทั้งสิ้น
     if (!CONFIG.API_URL) return Promise.reject(new Error('ยังไม่ได้ตั้งค่า API_URL ในไฟล์ index.html'));
+    // r33 ข้อผิดพลาดที่ติดป้าย net = ติดต่อเซิร์ฟเวอร์ไม่ได้ (ไม่มีสัญญาณ / ช้าเกิน) ไม่ใช่เซิร์ฟเวอร์ปฏิเสธ
+    const ctrl = opts && opts.timeoutMs && typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), opts.timeoutMs) : null;
+    const net = e => { e = e instanceof Error ? e : new Error(String(e)); e.net = true; return e; };
     p = fetch(CONFIG.API_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' }, // text/plain เพื่อเลี่ยง CORS preflight
-      body: JSON.stringify({ action, payload })
-    }).then(r => { if (!r.ok) throw new Error('เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ (' + r.status + ')'); return r.json(); });
+      body: JSON.stringify({ action, payload }),
+      signal: ctrl ? ctrl.signal : undefined
+    }).catch(e => { throw net(e); })
+      .then(r => { if (!r.ok) throw net(new Error('เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ (' + r.status + ')')); return r.json().catch(e => { throw net(e); }); })
+      .finally(() => { if (timer) clearTimeout(timer); });
   }
   return p.then(res => {
     if (!res || res.ok !== true) {
@@ -835,6 +853,203 @@ function api(action, payload) {
     }
     return res.data;
   });
+}
+
+/* =====================================================================
+ * r33 สแกนตอนไม่มีสัญญาณ: เก็บไว้ในมือถือแล้วส่งทีหลัง (ผู้ใช้กำหนด 6/12/2569)
+ *   - เปิดหน้าได้ตอนไม่มีเน็ต: sw.js จำหน้าเว็บ + ไลบรารีจดจำใบหน้า • ข้อมูลบริษัท (init) จำไว้ใน INIT_KEY
+ *   - เวลาที่บันทึก = เวลาตอนสแกน: นาฬิกามือถือ + ส่วนต่างกับนาฬิกาเซิร์ฟเวอร์ที่วัดตอนมีสัญญาณครั้งล่าสุด (SYNC_KEY)
+ *     ตอนส่งแนบส่วนต่างที่วัดใหม่ไปด้วย เซิร์ฟเวอร์ใช้ดูว่ามีคนแก้นาฬิกามือถือไหม (ติดหมายเหตุให้แอดมิน)
+ *   - เซิร์ฟเวอร์รับรายการที่ค้างไม่เกิน 12 ชม. • qid กันบันทึกซ้ำตอนส่งซ้ำ
+ *   - ส่งตามลำดับที่สแกน: ถ้ายังมีรายการค้าง สแกนใหม่ต่อท้ายคิวเสมอ
+ *   - รายการค้างมีค่าใบหน้า + รูปถ่าย เก็บในเครื่องจนกว่าจะส่งสำเร็จ แล้วลบทันที
+ * ===================================================================*/
+const OFF_TAG = TENANT.code || 'main';
+const INIT_KEY = 'faceatt_init_' + OFF_TAG;
+const SYNC_KEY = 'faceatt_sync_' + OFF_TAG;
+const QUEUE_KEY = 'faceatt_queue_' + OFF_TAG;
+const FAILED_KEY = 'faceatt_qfail_' + OFF_TAG;
+const LIB_CACHE = 'faceatt-lib-v1';            // ต้องตรงกับ LIB ใน sw.js
+const LIB_HOSTS = ['cdn.jsdelivr.net', 'storage.googleapis.com', 'fonts.googleapis.com', 'fonts.gstatic.com'];
+
+function lsGet(k) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } }
+function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
+function loadQueue() { const q = lsGet(QUEUE_KEY); return Array.isArray(q) ? q : []; }
+function saveQueue(q) {
+  if (!q.length) { try { localStorage.removeItem(QUEUE_KEY); } catch (e) { /* ไม่เป็นไร */ } return true; }
+  return lsSet(QUEUE_KEY, q);
+}
+function newQid() {
+  const r = (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 14));
+  return r.replace(/[^A-Za-z0-9-]/g, '').slice(0, 36);
+}
+function fmtClock(ms) {
+  return new Date(ms).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: CONFIG.TZ });
+}
+
+/** เก็บรายการไว้ท้ายคิว — คืน false ถ้าเต็ม (ที่เก็บในเครื่องเต็ม = ยอมทิ้งรูปหลักฐาน เก็บเวลาไว้ก่อน) */
+function enqueue(item) {
+  const q = loadQueue();
+  if (q.length >= CONFIG.QUEUE_MAX) return false;
+  q.push(item);
+  if (saveQueue(q)) return true;
+  item.payload.photo = '';
+  return saveQueue(q);
+}
+
+/** ข้อมูลจากเซิร์ฟเวอร์ตอนมีสัญญาณ: จำส่วนต่างนาฬิกา + ข้อมูลบริษัทไว้ใช้ตอนไม่มีสัญญาณ */
+function rememberSync(d) {
+  state.serverOffset = d.serverTime - Date.now();
+  state.sync = { offset: state.serverOffset, at: Date.now() };
+  state.offline = false;
+  lsSet(SYNC_KEY, state.sync);
+  lsSet(INIT_KEY, { d, savedAt: Date.now() });
+}
+
+/** ใช้ข้อมูลบริษัท (จากเซิร์ฟเวอร์ หรือที่จำไว้) แสดงหน้าแรก */
+function applyInit(d, fromCache) {
+  state.init = d;
+  applyLangConfig.apply(null, langPairFromInit(d));   // ภาษาหลัก/รองของบริษัท (r25)
+  applyTheme(themeFromInit(d));                       // ธีมสีของบริษัท (r25)
+  if (fromCache) {
+    state.offline = true;
+    state.sync = lsGet(SYNC_KEY);
+    state.serverOffset = state.sync ? state.sync.offset : 0;
+  } else rememberSync(d);
+  $('#company-name').textContent = d.companyName || 'ระบบลงเวลาทำงาน';
+  document.title = 'ลงเวลา | ' + (d.companyName || '');
+  renderDemoBar();
+  renderLocation();
+}
+
+/** สแกนแล้วส่งไม่ได้ → เก็บไว้ในเครื่อง แล้วบอกพนักงานว่าไม่ต้องสแกนซ้ำ */
+function queueCheckIn(type, p, capturedAt) {
+  const sync = state.sync || { offset: state.serverOffset, at: null };
+  const ok = enqueue({ qid: p.qid, type, payload: Object.assign({}, p, {
+    queued: true, capturedAt, syncOffsetMs: sync.offset, syncAt: sync.at
+  }) });
+  renderQueueBar();
+  if (!ok) return showResult(false, 'บันทึกไม่สำเร็จ', 'รายการค้างในเครื่องเต็ม กรุณาไปที่มีสัญญาณเพื่อส่งรายการเก่าก่อน');
+  showResult(true, 'บันทึกไว้ในเครื่องแล้ว', 'ยังไม่มีสัญญาณ — ระบบจะส่งให้เองเมื่อมีสัญญาณ ไม่ต้องสแกนซ้ำ', [
+    ['ประเภท', TYPES[type].label],
+    ['เวลา', fmtClock(capturedAt + sync.offset) + ' น.'],
+    ['สถานะ', 'รอส่ง']
+  ], '📤');
+  if (!state.offline) setTimeout(flushQueue, 500);      // มีสัญญาณแต่มีรายการเก่าค้าง = ส่งทั้งหมดตามลำดับ
+}
+
+/** ส่งรายการค้างทีละรายการตามลำดับ — ไม่มีสัญญาณ = หยุดรอรอบหน้า • เซิร์ฟเวอร์ปฏิเสธ = ย้ายไปรายการส่งไม่สำเร็จ */
+async function flushQueue() {
+  if (state.flushing || state.offline || !loadQueue().length) return;
+  state.flushing = true;
+  let sent = 0;
+  const failed = lsGet(FAILED_KEY) || [];
+  try {
+    for (const item of loadQueue()) {
+      const payload = Object.assign({}, item.payload, { sendOffsetMs: state.serverOffset });
+      try {
+        await api('checkIn', payload, { timeoutMs: CONFIG.CHECKIN_TIMEOUT_MS });
+        sent++;
+      } catch (e) {
+        if (e.net) { state.offline = true; break; }
+        failed.push({ type: item.type, at: item.payload.capturedAt + (item.payload.syncOffsetMs || 0), msg: e.message });
+      }
+      saveQueue(loadQueue().filter(x => x.qid !== item.qid));
+    }
+  } finally {
+    state.flushing = false;
+    lsSet(FAILED_KEY, failed.slice(-CONFIG.QUEUE_MAX));
+    renderQueueBar();
+    if (sent) toast('ส่งรายการค้างแล้ว ' + sent + ' รายการ');
+  }
+}
+
+/** ลองติดต่อเซิร์ฟเวอร์ใหม่ (มีสัญญาณกลับมา / ทุก 1 นาทีถ้ายังมีรายการค้าง / กดปุ่มส่งตอนนี้) */
+async function reconnect() {
+  if (state.reconnecting || TENANT.error) return;
+  state.reconnecting = true;
+  try {
+    const d = await api('init', {}, { timeoutMs: 20000 });
+    const wasOffline = state.offline;
+    state.init = d;
+    rememberSync(d);
+    if (wasOffline) renderLocation();
+    await flushQueue();
+  } catch (e) {
+    if (e.net) state.offline = true;
+  } finally {
+    state.reconnecting = false;
+    renderQueueBar();
+  }
+}
+
+function startQueueWatch() {
+  window.addEventListener('online', () => reconnect());
+  setInterval(() => { if (state.offline || loadQueue().length) reconnect(); }, 60000);
+  if (!state.offline) flushQueue();
+}
+
+/** แถบบนหน้าแรก: ไม่มีสัญญาณ / รอส่ง N รายการ / ส่งไม่สำเร็จ */
+function renderQueueBar() {
+  const el = $('#queue-bar');
+  if (!el) return;
+  const q = loadQueue(), failed = lsGet(FAILED_KEY) || [];
+  el.innerHTML = '';
+  const line = (text, btnText, onClick) => {
+    const d = document.createElement('div'); d.className = 'q-line';
+    const t = document.createElement('span'); t.textContent = text; d.appendChild(t);
+    if (btnText) {
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'btn sm';
+      b.textContent = btnText; b.addEventListener('click', onClick); d.appendChild(b);
+    }
+    el.appendChild(d);
+  };
+  if (state.offline && state.init) line('ไม่มีสัญญาณ — ลงเวลาได้ ระบบจะส่งให้เมื่อมีสัญญาณ');
+  if (q.length) line('📤 รอส่ง ' + q.length + ' รายการ', 'ส่งตอนนี้', () => reconnect());
+  if (failed.length) line('⚠️ ส่งรายการค้างไม่สำเร็จ ' + failed.length + ' รายการ', 'ดูรายละเอียด', showQueueFailed);
+  el.hidden = !el.childNodes.length;
+  i18nApplyTree(el);
+}
+
+/** รายการที่เซิร์ฟเวอร์ไม่รับ (เช่น ค้างเกิน 12 ชม. / ไม่พบใบหน้า) — ให้พนักงานแจ้งหัวหน้า */
+function showQueueFailed() {
+  const failed = lsGet(FAILED_KEY) || [];
+  const rows = [];
+  failed.forEach(f => {
+    rows.push([(TYPES[f.type] || { label: f.type }).label, fmtClock(f.at) + ' น.']);
+    rows.push(['สาเหตุ', f.msg]);
+  });
+  state.prevView = 'home';
+  showResult(false, 'ส่งรายการค้างไม่สำเร็จ', 'กรุณาแจ้งหัวหน้างานให้เพิ่มหรือแก้เวลาให้', rows, '', {
+    label: 'ลบรายการนี้',
+    onClick: () => { lsSet(FAILED_KEY, []); renderQueueBar(); showView('home'); }
+  });
+}
+
+/** ติดตั้ง sw.js (ให้เปิดหน้าได้ตอนไม่มีเน็ต) — เฉพาะ https / localhost และไม่ใช่หน้าที่เปิดจากลิงก์ Apps Script */
+function registerOffline() {
+  const isGas = typeof google !== 'undefined' && google.script && google.script.run;
+  if (isGas || !('serviceWorker' in navigator)) return;
+  if (location.protocol !== 'https:' && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') return;
+  navigator.serviceWorker.register('sw.js').catch(e => console.warn('sw.js', e));
+}
+
+/**
+ * จำไลบรารีจดจำใบหน้า/ฟอนต์ที่หน้านี้โหลดไปแล้ว ลงที่เก็บเดียวกับ sw.js
+ * (เปิดครั้งแรก sw.js ยังไม่ทันคุมหน้า ไฟล์ที่โหลดไปก่อนจึงยังไม่ถูกจำ)
+ */
+async function warmOfflineCache() {
+  if (!('caches' in window) || !navigator.serviceWorker || state.offline) return;
+  try {
+    const urls = [...new Set(performance.getEntriesByType('resource').map(e => e.name).filter(u => {
+      try { return LIB_HOSTS.indexOf(new URL(u).hostname) >= 0; } catch (e) { return false; }
+    }))];
+    const c = await caches.open(LIB_CACHE);
+    for (const u of urls) {
+      if (await c.match(u, { ignoreVary: true })) continue;
+      try { await c.add(new Request(u, { mode: 'cors', credentials: 'omit' })); } catch (e) { /* ไฟล์ที่ไม่ให้จำ ข้ามไป */ }
+    }
+  } catch (e) { console.warn('warmOfflineCache', e); }
 }
 
 /* =====================================================================
@@ -880,25 +1095,26 @@ async function boot() {
   initLang();
   startClock();
   // รหัสบริษัท (?c=) ต้องรู้ก่อนเรียกเซิร์ฟเวอร์ — รหัสผิดให้หยุดที่กล่องแจ้งเตือน ไม่ขอ GPS ไม่เรียกเซิร์ฟเวอร์
+  registerOffline();                                   // r33 เปิดหน้าได้ตอนไม่มีสัญญาณ
   if (!(await initTenant())) { showTenantError(); return; }
   startGps();
   try {
-    const d = await api('init');
-    state.init = d;
-    applyLangConfig.apply(null, langPairFromInit(d));   // ภาษาหลัก/รองของบริษัท (r25)
-    applyTheme(themeFromInit(d));                       // ธีมสีของบริษัท (r25)
-    state.serverOffset = d.serverTime - Date.now();
-    $('#company-name').textContent = d.companyName || 'ระบบลงเวลาทำงาน';
-    document.title = 'ลงเวลา | ' + (d.companyName || '');
-    renderDemoBar();
-    renderLocation();
+    applyInit(await api('init', {}, { timeoutMs: 20000 }), false);
   } catch (e) {
-    $('#company-name').textContent = 'เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ';
-    toast(e.message, 'err');
+    // r33 ไม่มีสัญญาณ: ใช้ข้อมูลบริษัทที่จำไว้ตอนเปิดครั้งก่อน ลงเวลาได้ แล้วค่อยส่งทีหลัง
+    const saved = e.net ? lsGet(INIT_KEY) : null;
+    if (saved && saved.d) applyInit(saved.d, true);
+    else {
+      $('#company-name').textContent = 'เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ';
+      toast(e.net && navigator.onLine === false ? 'ยังไม่เคยเปิดหน้านี้ตอนมีสัญญาณ กรุณาเปิดครั้งแรกตอนมีอินเทอร์เน็ต' : e.message, 'err');
+    }
   }
+  renderQueueBar();
+  startQueueWatch();
   // โหลดโมเดล AI ล่วงหน้าเบื้องหลัง เพื่อให้กดสแกนได้เร็วขึ้น
-  setTimeout(() => loadModels().catch(err => console.warn('preload models', err)), 800);
+  setTimeout(() => loadModels().then(() => setTimeout(warmOfflineCache, 3000)).catch(err => console.warn('preload models', err)), 800);
   if (CONFIG.LIVENESS_CHALLENGES.indexOf('BLINK') >= 0) setTimeout(() => loadMediaPipe(), 1500);
+  setTimeout(warmOfflineCache, 15000);                 // หลัง MediaPipe โหลดเสร็จ
 }
 
 function bindUI() {
@@ -1578,7 +1794,26 @@ const MY_RULES = [
   [/^นอกพื้นที่ \(ใกล้ (.+?) ห่าง (.+?)\)$/, m => 'ဧရိယာပြင်ပ (' + m[1] + ' အနီး ' + myUnits(m[2]) + ' ဝေး)'],
   ['นอกพื้นที่', 'ဧရိယာပြင်ပ'],
   // คำเดี่ยว
-  ['เข้างาน', 'အလုပ်ဝင်'], ['เลิกงาน', 'အလုပ်ဆင်း']
+  ['เข้างาน', 'အလုပ်ဝင်'], ['เลิกงาน', 'အလုပ်ဆင်း'],
+  // ---------- r33 สแกนตอนไม่มีสัญญาณ ส่งทีหลัง ----------
+  ['บันทึกไว้ในเครื่องแล้ว', 'ဤဖုန်းထဲတွင် သိမ်းထားပြီး'],
+  ['ยังไม่มีสัญญาณ — ระบบจะส่งให้เองเมื่อมีสัญญาณ ไม่ต้องสแกนซ้ำ', 'အင်တာနက် မရသေးပါ — လိုင်းရလျှင် အလိုအလျောက် ပို့မည်။ ထပ်မံ စကင်ဖတ်ရန် မလိုပါ'],
+  ['รอส่ง', 'ပို့ရန် စောင့်နေသည်'],
+  [/^รอส่ง (\d+) รายการ$/, m => 'ပို့ရန် စောင့်နေသည် ' + m[1] + ' ခု'],
+  ['ส่งตอนนี้', 'ယခု ပို့မည်'],
+  ['ไม่มีสัญญาณ — ลงเวลาได้ ระบบจะส่งให้เมื่อมีสัญญาณ', 'အင်တာနက် မရပါ — အချိန်မှတ်တမ်း တင်နိုင်သည်၊ လိုင်းရလျှင် ပို့မည်'],
+  [/^ส่งรายการค้างไม่สำเร็จ (\d+) รายการ$/, m => 'သိမ်းထားသော မှတ်တမ်း ' + m[1] + ' ခု ပို့မရပါ'],
+  ['ดูรายละเอียด', 'အသေးစိတ် ကြည့်ရန်'],
+  ['ส่งรายการค้างไม่สำเร็จ', 'သိမ်းထားသော မှတ်တမ်း ပို့မရပါ'],
+  ['กรุณาแจ้งหัวหน้างานให้เพิ่มหรือแก้เวลาให้', 'အချိန်ထည့်ရန် သို့မဟုတ် ပြင်ရန် ကြီးကြပ်သူကို အကြောင်းကြားပါ'],
+  [/^ส่งรายการค้างแล้ว (\d+) รายการ$/, m => 'သိမ်းထားသော မှတ်တမ်း ' + m[1] + ' ခု ပို့ပြီး'],
+  ['รายการค้างในเครื่องเต็ม กรุณาไปที่มีสัญญาณเพื่อส่งรายการเก่าก่อน', 'ဖုန်းထဲတွင် သိမ်းထားသော မှတ်တမ်း ပြည့်နေပြီ — အရင်မှတ်တမ်းများ ပို့ရန် လိုင်းရသောနေရာသို့ သွားပါ'],
+  [/^รายการนี้ค้างในมือถือนานเกิน (\d+) ชั่วโมง กรุณาแจ้งหัวหน้างานให้เพิ่มเวลาให้$/, m => 'ဤမှတ်တမ်းသည် ဖုန်းထဲတွင် ' + m[1] + ' နာရီကျော် ကြာနေပြီ — အချိန်ထည့်ပေးရန် ကြီးကြပ်သူကို အကြောင်းကြားပါ'],
+  ['เวลาในมือถือไม่ถูกต้อง กรุณาตั้งเวลาอัตโนมัติแล้วสแกนใหม่', 'ဖုန်းအချိန် မမှန်ပါ — အချိန်ကို အလိုအလျောက် သတ်မှတ်ပြီး ထပ်စကင်ဖတ်ပါ'],
+  ['ข้อมูลเวลาของรายการที่ส่งทีหลังไม่ครบ กรุณาสแกนใหม่', 'သိမ်းထားသော မှတ်တမ်း၏ အချိန်အချက်အလက် မပြည့်စုံပါ — ထပ်စကင်ဖတ်ပါ'],
+  ['สาเหตุ', 'အကြောင်းရင်း'],
+  ['ลบรายการนี้', 'ဤစာရင်းကို ဖျက်မည်'],
+  ['ยังไม่เคยเปิดหน้านี้ตอนมีสัญญาณ กรุณาเปิดครั้งแรกตอนมีอินเทอร์เน็ต', 'ဤစာမျက်နှာကို အင်တာနက်ရှိစဉ် တစ်ခါမှ မဖွင့်ရသေးပါ — အင်တာနက်ရှိစဉ် ပထမဆုံး ဖွင့်ပါ'],
 ];
 
 /** แปลงหน่วยไทย → พม่า เช่น "12 ม." → "12 မီတာ" */
@@ -1712,7 +1947,26 @@ const EN_RULES = [
   [/^นอกพื้นที่ \(ใกล้ (.+?) ห่าง (.+?)\)$/, m => 'Outside area (near ' + m[1] + ', ' + enUnits(m[2]) + ' away)'],
   ['นอกพื้นที่', 'Outside area'],
   // คำเดี่ยว
-  ['เข้างาน', 'Clock-in'], ['เลิกงาน', 'Clock-out']
+  ['เข้างาน', 'Clock-in'], ['เลิกงาน', 'Clock-out'],
+  // ---------- r33 สแกนตอนไม่มีสัญญาณ ส่งทีหลัง ----------
+  ['บันทึกไว้ในเครื่องแล้ว', 'Saved on this phone'],
+  ['ยังไม่มีสัญญาณ — ระบบจะส่งให้เองเมื่อมีสัญญาณ ไม่ต้องสแกนซ้ำ', 'No signal yet — it will be sent automatically when there is signal. No need to scan again.'],
+  ['รอส่ง', 'Waiting to send'],
+  [/^รอส่ง (\d+) รายการ$/, m => 'Waiting to send: ' + m[1]],
+  ['ส่งตอนนี้', 'Send now'],
+  ['ไม่มีสัญญาณ — ลงเวลาได้ ระบบจะส่งให้เมื่อมีสัญญาณ', 'No signal — you can still clock in/out; it will be sent when there is signal'],
+  [/^ส่งรายการค้างไม่สำเร็จ (\d+) รายการ$/, m => m[1] + ' saved record(s) could not be sent'],
+  ['ดูรายละเอียด', 'View details'],
+  ['ส่งรายการค้างไม่สำเร็จ', 'Saved records not sent'],
+  ['กรุณาแจ้งหัวหน้างานให้เพิ่มหรือแก้เวลาให้', 'Please ask your supervisor to add or fix the time'],
+  [/^ส่งรายการค้างแล้ว (\d+) รายการ$/, m => 'Sent ' + m[1] + ' saved record(s)'],
+  ['รายการค้างในเครื่องเต็ม กรุณาไปที่มีสัญญาณเพื่อส่งรายการเก่าก่อน', 'Too many saved records on this phone — go where there is signal to send them first'],
+  [/^รายการนี้ค้างในมือถือนานเกิน (\d+) ชั่วโมง กรุณาแจ้งหัวหน้างานให้เพิ่มเวลาให้$/, m => 'This record stayed on the phone for more than ' + m[1] + ' hours — please ask your supervisor to add the time'],
+  ['เวลาในมือถือไม่ถูกต้อง กรุณาตั้งเวลาอัตโนมัติแล้วสแกนใหม่', 'The phone clock is wrong — set the time to automatic and scan again'],
+  ['ข้อมูลเวลาของรายการที่ส่งทีหลังไม่ครบ กรุณาสแกนใหม่', 'Time data of the saved record is incomplete — please scan again'],
+  ['สาเหตุ', 'Reason'],
+  ['ลบรายการนี้', 'Remove this list'],
+  ['ยังไม่เคยเปิดหน้านี้ตอนมีสัญญาณ กรุณาเปิดครั้งแรกตอนมีอินเทอร์เน็ต', 'This page has not been opened with internet yet — open it once while online first'],
 ];
 
 /** แปลงหน่วยไทย → อังกฤษ เช่น "12 ม." → "12 m" */
@@ -1853,7 +2107,26 @@ const KM_RULES = [
   [/^นอกพื้นที่ \(ใกล้ (.+?) ห่าง (.+?)\)$/, m => 'ក្រៅតំបន់ (ជិត ' + m[1] + ' ឆ្ងាយ ' + kmUnits(m[2]) + ')'],
   ['นอกพื้นที่', 'ក្រៅតំបន់'],
   // คำเดี่ยว
-  ['เข้างาน', 'ចូលធ្វើការ'], ['เลิกงาน', 'ចេញពីការងារ']
+  ['เข้างาน', 'ចូលធ្វើការ'], ['เลิกงาน', 'ចេញពីការងារ'],
+  // ---------- r33 สแกนตอนไม่มีสัญญาณ ส่งทีหลัง ----------
+  ['บันทึกไว้ในเครื่องแล้ว', 'បានរក្សាទុកក្នុងទូរសព្ទនេះ'],
+  ['ยังไม่มีสัญญาณ — ระบบจะส่งให้เองเมื่อมีสัญญาณ ไม่ต้องสแกนซ้ำ', 'មិនទាន់មានសេវាអ៊ីនធឺណិត — ប្រព័ន្ធនឹងផ្ញើដោយស្វ័យប្រវត្តិពេលមានសេវា មិនបាច់ស្កេនម្តងទៀតទេ'],
+  ['รอส่ง', 'រង់ចាំផ្ញើ'],
+  [/^รอส่ง (\d+) รายการ$/, m => 'រង់ចាំផ្ញើ ' + m[1] + ' ការកត់ត្រា'],
+  ['ส่งตอนนี้', 'ផ្ញើឥឡូវ'],
+  ['ไม่มีสัญญาณ — ลงเวลาได้ ระบบจะส่งให้เมื่อมีสัญญาณ', 'គ្មានសេវាអ៊ីនធឺណិត — អាចកត់ម៉ោងបាន ប្រព័ន្ធនឹងផ្ញើពេលមានសេវា'],
+  [/^ส่งรายการค้างไม่สำเร็จ (\d+) รายการ$/, m => 'មិនអាចផ្ញើការកត់ត្រាដែលរក្សាទុក ' + m[1] + ' បាន'],
+  ['ดูรายละเอียด', 'មើលព័ត៌មានលម្អិត'],
+  ['ส่งรายการค้างไม่สำเร็จ', 'មិនអាចផ្ញើការកត់ត្រាដែលរក្សាទុកបាន'],
+  ['กรุณาแจ้งหัวหน้างานให้เพิ่มหรือแก้เวลาให้', 'សូមជូនដំណឹងប្រធានក្រុមឱ្យបន្ថែម ឬកែម៉ោងឱ្យ'],
+  [/^ส่งรายการค้างแล้ว (\d+) รายการ$/, m => 'បានផ្ញើការកត់ត្រាដែលរក្សាទុក ' + m[1]],
+  ['รายการค้างในเครื่องเต็ม กรุณาไปที่มีสัญญาณเพื่อส่งรายการเก่าก่อน', 'ការកត់ត្រាក្នុងទូរសព្ទពេញហើយ — សូមទៅកន្លែងមានសេវាដើម្បីផ្ញើការកត់ត្រាចាស់ជាមុនសិន'],
+  [/^รายการนี้ค้างในมือถือนานเกิน (\d+) ชั่วโมง กรุณาแจ้งหัวหน้างานให้เพิ่มเวลาให้$/, m => 'ការកត់ត្រានេះនៅក្នុងទូរសព្ទលើសពី ' + m[1] + ' ម៉ោង — សូមជូនដំណឹងប្រធានក្រុមឱ្យបន្ថែមម៉ោងឱ្យ'],
+  ['เวลาในมือถือไม่ถูกต้อง กรุณาตั้งเวลาอัตโนมัติแล้วสแกนใหม่', 'ម៉ោងក្នុងទូរសព្ទមិនត្រឹមត្រូវ — សូមកំណត់ម៉ោងស្វ័យប្រវត្តិ រួចស្កេនម្តងទៀត'],
+  ['ข้อมูลเวลาของรายการที่ส่งทีหลังไม่ครบ กรุณาสแกนใหม่', 'ទិន្នន័យម៉ោងនៃការកត់ត្រាដែលរក្សាទុកមិនគ្រប់ — សូមស្កេនម្តងទៀត'],
+  ['สาเหตุ', 'មូលហេតុ'],
+  ['ลบรายการนี้', 'លុបបញ្ជីនេះ'],
+  ['ยังไม่เคยเปิดหน้านี้ตอนมีสัญญาณ กรุณาเปิดครั้งแรกตอนมีอินเทอร์เน็ต', 'មិនទាន់ធ្លាប់បើកទំព័រនេះពេលមានអ៊ីនធឺណិតទេ — សូមបើកលើកដំបូងពេលមានអ៊ីនធឺណិត'],
 ];
 
 const LO_RULES = [
@@ -1974,7 +2247,26 @@ const LO_RULES = [
   [/^นอกพื้นที่ \(ใกล้ (.+?) ห่าง (.+?)\)$/, m => 'ນອກພື້ນທີ່ (ໃກ້ ' + m[1] + ' ຫ່າງ ' + loUnits(m[2]) + ')'],
   ['นอกพื้นที่', 'ນອກພື້ນທີ່'],
   // คำเดี่ยว
-  ['เข้างาน', 'ເຂົ້າວຽກ'], ['เลิกงาน', 'ເລີກວຽກ']
+  ['เข้างาน', 'ເຂົ້າວຽກ'], ['เลิกงาน', 'ເລີກວຽກ'],
+  // ---------- r33 สแกนตอนไม่มีสัญญาณ ส่งทีหลัง ----------
+  ['บันทึกไว้ในเครื่องแล้ว', 'ບັນທຶກໄວ້ໃນເຄື່ອງແລ້ວ'],
+  ['ยังไม่มีสัญญาณ — ระบบจะส่งให้เองเมื่อมีสัญญาณ ไม่ต้องสแกนซ้ำ', 'ຍັງບໍ່ມີສັນຍານ — ລະບົບຈະສົ່ງໃຫ້ເອງເມື່ອມີສັນຍານ ບໍ່ຕ້ອງສະແກນຊ້ຳ'],
+  ['รอส่ง', 'ລໍຖ້າສົ່ງ'],
+  [/^รอส่ง (\d+) รายการ$/, m => 'ລໍຖ້າສົ່ງ ' + m[1] + ' ລາຍການ'],
+  ['ส่งตอนนี้', 'ສົ່ງດຽວນີ້'],
+  ['ไม่มีสัญญาณ — ลงเวลาได้ ระบบจะส่งให้เมื่อมีสัญญาณ', 'ບໍ່ມີສັນຍານ — ລົງເວລາໄດ້ ລະບົບຈະສົ່ງໃຫ້ເມື່ອມີສັນຍານ'],
+  [/^ส่งรายการค้างไม่สำเร็จ (\d+) รายการ$/, m => 'ສົ່ງລາຍການທີ່ຄ້າງບໍ່ສຳເລັດ ' + m[1] + ' ລາຍການ'],
+  ['ดูรายละเอียด', 'ເບິ່ງລາຍລະອຽດ'],
+  ['ส่งรายการค้างไม่สำเร็จ', 'ສົ່ງລາຍການທີ່ຄ້າງບໍ່ສຳເລັດ'],
+  ['กรุณาแจ้งหัวหน้างานให้เพิ่มหรือแก้เวลาให้', 'ກະລຸນາແຈ້ງຫົວໜ້າງານໃຫ້ເພີ່ມ ຫຼື ແກ້ເວລາໃຫ້'],
+  [/^ส่งรายการค้างแล้ว (\d+) รายการ$/, m => 'ສົ່ງລາຍການທີ່ຄ້າງແລ້ວ ' + m[1] + ' ລາຍການ'],
+  ['รายการค้างในเครื่องเต็ม กรุณาไปที่มีสัญญาณเพื่อส่งรายการเก่าก่อน', 'ລາຍການຄ້າງໃນເຄື່ອງເຕັມແລ້ວ — ກະລຸນາໄປບ່ອນທີ່ມີສັນຍານເພື່ອສົ່ງລາຍການເກົ່າກ່ອນ'],
+  [/^รายการนี้ค้างในมือถือนานเกิน (\d+) ชั่วโมง กรุณาแจ้งหัวหน้างานให้เพิ่มเวลาให้$/, m => 'ລາຍການນີ້ຄ້າງໃນເຄື່ອງເກີນ ' + m[1] + ' ຊົ່ວໂມງ — ກະລຸນາແຈ້ງຫົວໜ້າງານໃຫ້ເພີ່ມເວລາໃຫ້'],
+  ['เวลาในมือถือไม่ถูกต้อง กรุณาตั้งเวลาอัตโนมัติแล้วสแกนใหม่', 'ເວລາໃນເຄື່ອງບໍ່ຖືກຕ້ອງ — ກະລຸນາຕັ້ງເວລາອັດຕະໂນມັດ ແລ້ວສະແກນໃໝ່'],
+  ['ข้อมูลเวลาของรายการที่ส่งทีหลังไม่ครบ กรุณาสแกนใหม่', 'ຂໍ້ມູນເວລາຂອງລາຍການທີ່ຄ້າງບໍ່ຄົບ — ກະລຸນາສະແກນໃໝ່'],
+  ['สาเหตุ', 'ສາເຫດ'],
+  ['ลบรายการนี้', 'ລຶບລາຍການນີ້'],
+  ['ยังไม่เคยเปิดหน้านี้ตอนมีสัญญาณ กรุณาเปิดครั้งแรกตอนมีอินเทอร์เน็ต', 'ຍັງບໍ່ເຄີຍເປີດໜ້ານີ້ຕອນມີອິນເຕີເນັດ — ກະລຸນາເປີດຄັ້ງທຳອິດຕອນມີອິນເຕີເນັດ'],
 ];
 
 const ZH_RULES = [
@@ -2095,7 +2387,26 @@ const ZH_RULES = [
   [/^นอกพื้นที่ \(ใกล้ (.+?) ห่าง (.+?)\)$/, m => '区域外（靠近 ' + m[1] + '，距离 ' + zhUnits(m[2]) + '）'],
   ['นอกพื้นที่', '区域外'],
   // คำเดี่ยว
-  ['เข้างาน', '上班'], ['เลิกงาน', '下班']
+  ['เข้างาน', '上班'], ['เลิกงาน', '下班'],
+  // ---------- r33 สแกนตอนไม่มีสัญญาณ ส่งทีหลัง ----------
+  ['บันทึกไว้ในเครื่องแล้ว', '已保存在本机'],
+  ['ยังไม่มีสัญญาณ — ระบบจะส่งให้เองเมื่อมีสัญญาณ ไม่ต้องสแกนซ้ำ', '暂无网络 — 有网络时系统会自动发送，无需重新扫描'],
+  ['รอส่ง', '等待发送'],
+  [/^รอส่ง (\d+) รายการ$/, m => '等待发送 ' + m[1] + ' 条'],
+  ['ส่งตอนนี้', '立即发送'],
+  ['ไม่มีสัญญาณ — ลงเวลาได้ ระบบจะส่งให้เมื่อมีสัญญาณ', '无网络 — 仍可打卡，有网络时自动发送'],
+  [/^ส่งรายการค้างไม่สำเร็จ (\d+) รายการ$/, m => m[1] + ' 条保存的记录发送失败'],
+  ['ดูรายละเอียด', '查看详情'],
+  ['ส่งรายการค้างไม่สำเร็จ', '保存的记录发送失败'],
+  ['กรุณาแจ้งหัวหน้างานให้เพิ่มหรือแก้เวลาให้', '请通知主管帮您补录或修改时间'],
+  [/^ส่งรายการค้างแล้ว (\d+) รายการ$/, m => '已发送 ' + m[1] + ' 条保存的记录'],
+  ['รายการค้างในเครื่องเต็ม กรุณาไปที่มีสัญญาณเพื่อส่งรายการเก่าก่อน', '本机保存的记录已满 — 请先到有网络的地方发送旧记录'],
+  [/^รายการนี้ค้างในมือถือนานเกิน (\d+) ชั่วโมง กรุณาแจ้งหัวหน้างานให้เพิ่มเวลาให้$/, m => '此记录在手机中超过 ' + m[1] + ' 小时 — 请通知主管帮您补录时间'],
+  ['เวลาในมือถือไม่ถูกต้อง กรุณาตั้งเวลาอัตโนมัติแล้วสแกนใหม่', '手机时间不正确 — 请设置为自动时间后重新扫描'],
+  ['ข้อมูลเวลาของรายการที่ส่งทีหลังไม่ครบ กรุณาสแกนใหม่', '保存记录的时间数据不完整 — 请重新扫描'],
+  ['สาเหตุ', '原因'],
+  ['ลบรายการนี้', '删除此列表'],
+  ['ยังไม่เคยเปิดหน้านี้ตอนมีสัญญาณ กรุณาเปิดครั้งแรกตอนมีอินเทอร์เน็ต', '此页面尚未在联网时打开过 — 请先在有网络时打开一次'],
 ];
 
 /** แปลงหน่วยไทย → เขมร / ลาว / จีน เช่น "12 ม." → "12 ម៉ែត្រ" */
@@ -3035,6 +3346,8 @@ async function submitCheckIn(s, descriptor, canvas) {
   setRing('busy');
   setInstruction('กำลังบันทึกเวลา...');
   const pos = state.pos;
+  const capturedAt = Date.now();     // r33 เวลาตอนสแกน (นาฬิกามือถือ) ใช้เมื่อต้องเก็บไว้ส่งทีหลัง
+  const qid = newQid();              // r33 รหัสรายการ กันบันทึกซ้ำเมื่อส่งซ้ำ
   const stamp = type => makePhoto(canvas, [
     TYPES[type].label + ' • ' + thaiDateTime(),
     s.offsite ? 'นอกพื้นที่ (ใกล้ ' + s.loc.nearestName + ' ' + fmtDist(s.loc.distance) + ')'
@@ -3049,14 +3362,22 @@ async function submitCheckIn(s, descriptor, canvas) {
     photo: stamp(type),
     liveness: s.challenges.length > 0,
     offsite: !!s.offsite,
-    userAgent: navigator.userAgent.slice(0, 200)
+    userAgent: navigator.userAgent.slice(0, 200),
+    qid: type === s.type ? qid : qid.slice(0, 30) + '-alt'
   });
+  const first = payload(s.type);
+  // r33 ไม่มีสัญญาณ หรือยังมีรายการค้าง (ต้องส่งตามลำดับ) = เก็บไว้ในเครื่อง
+  if (state.offline || navigator.onLine === false || loadQueue().length) {
+    closeScanner();
+    return queueCheckIn(s.type, first, capturedAt);
+  }
   try {
-    const res = await api('checkIn', payload(s.type));
+    const res = await api('checkIn', first, { timeoutMs: CONFIG.CHECKIN_TIMEOUT_MS });
     closeScanner();
     showCheckInSuccess(res);
   } catch (e) {
     closeScanner();
+    if (e.net) { state.offline = true; return queueCheckIn(s.type, first, capturedAt); }   // สัญญาณหลุดระหว่างส่ง
     usePersonLang(e.lang);   // รู้ตัวคนสแกนแล้ว ➜ แจ้งเตือนเป็นภาษาของเขา
     if (e.code === 'OPEN_SESSION' && s.type === 'CLOCK_IN') {
       // กดเข้างานซ้ำ: ไม่บันทึก แล้วเสนอให้เปลี่ยนเป็นเลิกงาน (ใช้ใบหน้าที่สแกนไปแล้ว ไม่ต้องสแกนใหม่)
@@ -3579,7 +3900,10 @@ async function loadLogs(date) {
 function renderLogs(logs, date) {
   state.logs = logs; state.logsDate = date;
   // r27 รายการที่ติดธง "GPS น่าสงสัย" — ติ๊กเพื่อดูเฉพาะรายการเหล่านี้ (ระบบไม่บล็อก ให้แอดมินตัดสินเอง)
-  const flagged = logs.filter(l => l.gpsFlag && !/^VOID_/.test(l.type));
+  // r33 หมายเหตุที่ขึ้นต้นด้วย 📤 = รายการที่สแกนตอนไม่มีสัญญาณ (ไม่ใช่ GPS น่าสงสัย) แสดงแยกกล่อง
+  const gpsOf = l => String(l.gpsFlag || '').split(' | ').filter(x => x && x.indexOf('📤') !== 0);
+  const syncOf = l => String(l.gpsFlag || '').split(' | ').filter(x => x.indexOf('📤') === 0);
+  const flagged = logs.filter(l => gpsOf(l).length && !/^VOID_/.test(l.type));
   if (!flagged.length) state.logsGpsOnly = false;
   $('#log-gps-filter').innerHTML = flagged.length ? `<label class="gps-filter"><input type="checkbox" id="log-gps-only"${state.logsGpsOnly ? ' checked' : ''}>
     ⚠️ GPS น่าสงสัย ${flagged.length} รายการ — ติ๊กเพื่อดูเฉพาะรายการนี้</label>` : '';
@@ -3614,7 +3938,8 @@ function renderLogs(logs, date) {
         ${l.photoUrl ? `<a class="small" href="${esc(l.photoUrl)}" target="_blank" rel="noopener">🖼️ รูปหลักฐาน</a>` : ''}
         ${noGps ? '' : `<a class="small" href="https://www.google.com/maps?q=${l.lat},${l.lng}" target="_blank" rel="noopener">🗺️ พิกัด</a>`}
       </div>
-      ${l.gpsFlag ? `<div class="gps-flag">⚠️ GPS น่าสงสัย: ${esc(l.gpsFlag).split(' | ').join('<br>')}<br><span style="opacity:.8">ตรวจรูปหลักฐานและพิกัด ถ้าไม่ได้อยู่หน้างานจริง กด "ยกเลิกรายการ"</span></div>` : ''}
+      ${gpsOf(l).length ? `<div class="gps-flag">⚠️ GPS น่าสงสัย: ${gpsOf(l).map(esc).join('<br>')}<br><span style="opacity:.8">ตรวจรูปหลักฐานและพิกัด ถ้าไม่ได้อยู่หน้างานจริง กด "ยกเลิกรายการ"</span></div>` : ''}
+      ${syncOf(l).length ? `<div class="edit-stamp">${syncOf(l).map(esc).join('<br>')}</div>` : ''}
       ${l.editedAt ? `<div class="edit-stamp">✍️ ${esc(l.editedBy || 'แอดมิน')} แก้ไขล่าสุด ${esc(l.editedAt)} น.<br>${esc(l.editNote).split(' | ').join('<br>')}</div>` : ''}
       ${voided ? '' : `<div class="item-actions">
         <button class="btn sm" data-act="edit-log" data-id="${esc(l.logId)}">✏️ แก้เวลา</button>
